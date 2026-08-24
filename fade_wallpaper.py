@@ -12,8 +12,9 @@ Two supported calling styles:
 
   2. Pass a FOLDER (recommended -- fixes "picks the same wallpaper twice"):
      /path/python3 fade_wallpaper.py "/path/to/Wallpapers" 0.67
-     The script will pick a random image from the folder, excluding
-     whichever one it used last time.
+     The script will pick a random image from the folder, preferring ones
+     that haven't been shown recently (a sliding history window, like
+     Spotify's shuffle avoids repeats).
 
 Requires: pyobjc-framework-Cocoa, pyobjc-framework-Quartz
 Install with:
@@ -31,7 +32,14 @@ from datetime import datetime
 
 LOG_PATH = "/tmp/fade_wallpaper.log"
 LOCK_PATH = "/tmp/fade_wallpaper.lock"
-LAST_IMAGE_PATH = "/tmp/fade_wallpaper_last.txt"
+HISTORY_PATH = "/tmp/fade_wallpaper_history.txt"
+
+# Fraction of the folder that counts as "recently used" and gets excluded
+# from the next pick -- a sliding window rather than just excluding the
+# single last pick, so images stay out of rotation for longer (closer to
+# how Spotify's shuffle avoids repeats).
+HISTORY_WINDOW_FRACTION = 0.8
+HISTORY_MAX_ENTRIES = 200  # hard cap so the history file never grows unbounded
 
 # How long (seconds) a new invocation will politely wait for a currently
 # running fade to finish, instead of immediately giving up. This is what
@@ -95,27 +103,31 @@ def release_lock() -> None:
         _lock_fd = None
 
 
-def _read_last_image() -> str:
+def _read_history() -> list:
     try:
-        with open(LAST_IMAGE_PATH) as f:
-            return f.read().strip()
+        with open(HISTORY_PATH) as f:
+            return [line.strip() for line in f if line.strip()]
     except OSError:
-        return ""
+        return []
 
 
-def _write_last_image(path: str) -> None:
+def _append_to_history(path: str) -> None:
+    history = _read_history()
+    history.append(path)
+    history = history[-HISTORY_MAX_ENTRIES:]
     try:
-        with open(LAST_IMAGE_PATH, "w") as f:
-            f.write(path)
+        with open(HISTORY_PATH, "w") as f:
+            f.write("\n".join(history) + "\n")
     except OSError:
         pass
 
 
 def resolve_image_path(arg: str) -> str:
     """
-    If `arg` is a folder, pick a random image inside it, excluding
-    whichever image was used last time (so back-to-back taps can't
-    silently reselect the wallpaper you're already looking at).
+    If `arg` is a folder, pick a random image inside it, preferring ones
+    that haven't shown up in the recent history (so back-to-back taps
+    can't silently reselect the wallpaper you're already looking at, and
+    images stay out of rotation for a while after being shown).
     If `arg` is already a file, just use it as-is (old behavior).
     """
     if os.path.isfile(arg):
@@ -135,10 +147,14 @@ def resolve_image_path(arg: str) -> str:
         log(f"ERROR: no images found in folder: {arg}")
         return arg
 
-    last = _read_last_image()
-    pool = [c for c in candidates if c != last] or candidates  # don't empty the pool if folder has just 1 image
+    # Never exclude the whole pool -- always leave at least one candidate
+    # eligible even for a small folder.
+    window = max(1, min(len(candidates) - 1, round(len(candidates) * HISTORY_WINDOW_FRACTION)))
+    history = _read_history()
+    recently_used = set(history[-window:])
+    pool = [c for c in candidates if c not in recently_used] or candidates
     choice = random.choice(pool)
-    log(f"folder mode: picked {choice!r} (excluded last={last!r}, pool size {len(pool)}/{len(candidates)})")
+    log(f"folder mode: picked {choice!r} (window={window}, pool size {len(pool)}/{len(candidates)})")
     return choice
 
 
@@ -217,7 +233,7 @@ def set_real_wallpaper(image_path: str) -> None:
                           f"{result.stderr.strip()}\n")
     else:
         log(f"osascript succeeded for path: {image_path}")
-        _write_last_image(image_path)
+        _append_to_history(image_path)
 
 
 def main() -> None:
