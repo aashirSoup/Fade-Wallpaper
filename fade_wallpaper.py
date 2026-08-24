@@ -3,12 +3,17 @@
 fade_wallpaper.py
 
 Fades the desktop wallpaper to a new image on macOS.
-Meant to be called from an Apple Shortcuts "Run Shell Script" action:
+Meant to be called from an Apple Shortcuts "Run Shell Script" action.
 
-    /usr/bin/python3 /path/to/fade_wallpaper.py "/path/to/new_image.jpg" 0.6
+Two supported calling styles:
 
-Argument 1: absolute path to the new wallpaper image
-Argument 2 (optional): fade duration in seconds (default 0.6)
+  1. Pass a single image directly (old behavior, still works):
+     /path/python3 fade_wallpaper.py "/path/to/image.jpg" 0.67
+
+  2. Pass a FOLDER (recommended -- fixes "picks the same wallpaper twice"):
+     /path/python3 fade_wallpaper.py "/path/to/Wallpapers" 0.67
+     The script will pick a random image from the folder, excluding
+     whichever one it used last time.
 
 Requires: pyobjc-framework-Cocoa, pyobjc-framework-Quartz
 Install with:
@@ -17,12 +22,25 @@ Install with:
 
 import sys
 import os
+import fcntl
+import random
 import subprocess
+import time
 import traceback
 from datetime import datetime
 
 LOG_PATH = "/tmp/fade_wallpaper.log"
 LOCK_PATH = "/tmp/fade_wallpaper.lock"
+LAST_IMAGE_PATH = "/tmp/fade_wallpaper_last.txt"
+
+# How long (seconds) a new invocation will politely wait for a currently
+# running fade to finish, instead of immediately giving up. This is what
+# makes rapid re-taps of the menu bar button queue up instead of silently
+# doing nothing.
+LOCK_WAIT_TIMEOUT = 4.0
+LOCK_POLL_INTERVAL = 0.1
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".tiff", ".gif", ".bmp"}
 
 
 def log(msg: str) -> None:
@@ -30,50 +48,98 @@ def log(msg: str) -> None:
         f.write(f"{datetime.now().isoformat()} | {msg}\n")
 
 
-def _pid_is_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)  # signal 0: doesn't actually send anything, just checks
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # process exists, just owned by someone else
-    return True
+_lock_fd = None
 
 
 def acquire_lock() -> bool:
     """
     Returns True if we got the lock and should proceed.
-    Returns False if another instance is genuinely still running.
-    A lock file left behind by a crashed/killed prior run (whose PID is no
-    longer alive) is treated as stale and cleared automatically.
+
+    Uses flock(2) on a fixed file, which the kernel guarantees is atomic
+    (no race between "check if free" and "claim it" like a PID-file scheme
+    would have) and which is released automatically by the OS if this
+    process dies or is force-exited, so there's no stale-lock bookkeeping
+    to do.
+
+    If another instance is currently running, this WAITS (polling) for up
+    to LOCK_WAIT_TIMEOUT seconds for it to finish, rather than bailing out
+    instantly. A fade cycle normally finishes well within that window, so
+    a quick double-tap on the menu bar button now queues up and still runs,
+    instead of silently doing nothing.
     """
-    if os.path.exists(LOCK_PATH):
+    global _lock_fd
+    _lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o644)
+
+    waited = 0.0
+    while True:
         try:
-            with open(LOCK_PATH) as f:
-                old_pid = int(f.read().strip())
-        except (ValueError, OSError):
-            old_pid = None
-
-        if old_pid is not None and _pid_is_alive(old_pid):
-            log(f"lock held by live pid {old_pid} -- skipping this run")
-            return False
-
-        log(f"found stale lock (pid {old_pid} not running) -- clearing it")
-        os.remove(LOCK_PATH)
-
-    with open(LOCK_PATH, "w") as f:
-        f.write(str(os.getpid()))
-    return True
+            fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if waited == 0.0:
+                log("lock held by a live run -- waiting for it to finish")
+            if waited >= LOCK_WAIT_TIMEOUT:
+                log(f"lock still held after {LOCK_WAIT_TIMEOUT}s -- giving up this run")
+                os.close(_lock_fd)
+                _lock_fd = None
+                return False
+            time.sleep(LOCK_POLL_INTERVAL)
+            waited += LOCK_POLL_INTERVAL
 
 
 def release_lock() -> None:
+    global _lock_fd
+    if _lock_fd is not None:
+        fcntl.flock(_lock_fd, fcntl.LOCK_UN)
+        os.close(_lock_fd)
+        _lock_fd = None
+
+
+def _read_last_image() -> str:
     try:
-        with open(LOCK_PATH) as f:
-            owner_pid = int(f.read().strip())
-        if owner_pid == os.getpid():
-            os.remove(LOCK_PATH)
-    except (ValueError, OSError):
+        with open(LAST_IMAGE_PATH) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _write_last_image(path: str) -> None:
+    try:
+        with open(LAST_IMAGE_PATH, "w") as f:
+            f.write(path)
+    except OSError:
         pass
+
+
+def resolve_image_path(arg: str) -> str:
+    """
+    If `arg` is a folder, pick a random image inside it, excluding
+    whichever image was used last time (so back-to-back taps can't
+    silently reselect the wallpaper you're already looking at).
+    If `arg` is already a file, just use it as-is (old behavior).
+    """
+    if os.path.isfile(arg):
+        return arg
+
+    if not os.path.isdir(arg):
+        log(f"ERROR: path is neither a file nor a folder: {arg}")
+        return arg  # let the caller's NSImage load fail loudly with a clear log line
+
+    candidates = [
+        os.path.join(arg, name)
+        for name in os.listdir(arg)
+        if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS
+    ]
+
+    if not candidates:
+        log(f"ERROR: no images found in folder: {arg}")
+        return arg
+
+    last = _read_last_image()
+    pool = [c for c in candidates if c != last] or candidates  # don't empty the pool if folder has just 1 image
+    choice = random.choice(pool)
+    log(f"folder mode: picked {choice!r} (excluded last={last!r}, pool size {len(pool)}/{len(candidates)})")
+    return choice
 
 
 import objc
@@ -100,9 +166,6 @@ def crop_to_fill(image: "NSImage", target_size) -> "NSImage":
     """
     Return a new NSImage of exactly target_size, cropped (not letterboxed)
     from the source image -- matching macOS's "Fill Screen" wallpaper mode.
-    Done entirely with plain NSImage drawing (lockFocus/drawInRect), which
-    is a much more stable path in PyObjC than handing raw CGImageRefs to a
-    CALayer's .contents directly.
     """
     src_size = image.size()
     target_w, target_h = target_size.width, target_size.height
@@ -112,12 +175,10 @@ def crop_to_fill(image: "NSImage", target_size) -> "NSImage":
     src_aspect = src_w / src_h
 
     if src_aspect > target_aspect:
-        # Source is relatively wider than the screen -- crop left/right.
         crop_w = src_h * target_aspect
         crop_x = (src_w - crop_w) / 2.0
         crop_rect = NSMakeRect(crop_x, 0, crop_w, src_h)
     else:
-        # Source is relatively taller than the screen -- crop top/bottom.
         crop_h = src_w / target_aspect
         crop_y = (src_h - crop_h) / 2.0
         crop_rect = NSMakeRect(0, crop_y, src_w, crop_h)
@@ -135,12 +196,6 @@ def crop_to_fill(image: "NSImage", target_size) -> "NSImage":
 
 
 def _escape_for_applescript(path: str) -> str:
-    """
-    Make a path safe to embed inside an AppleScript double-quoted string.
-    AppleScript strings only need backslashes and double-quotes escaped --
-    this neutralizes stray backslashes (e.g. from shell over-escaping) and
-    any literal quote characters in the filename.
-    """
     return path.replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -162,34 +217,32 @@ def set_real_wallpaper(image_path: str) -> None:
                           f"{result.stderr.strip()}\n")
     else:
         log(f"osascript succeeded for path: {image_path}")
+        _write_last_image(image_path)
 
 
 def main() -> None:
     log(f"received argv: {sys.argv!r}")
 
-    if not acquire_lock():
-        # Another fade is already in progress -- just exit quietly rather
-        # than colliding with it (this is what makes rapid re-triggering
-        # safe instead of crash-prone).
-        return
-
     if len(sys.argv) < 2 or not sys.argv[1].strip():
-        log("ERROR: no image path received -- exiting")
-        print("Usage: fade_wallpaper.py <image_path> [duration_seconds]")
-        release_lock()
+        log("ERROR: no image/folder path received -- exiting")
+        print("Usage: fade_wallpaper.py <image_or_folder_path> [duration_seconds]")
         sys.exit(1)
 
-    image_path = sys.argv[1]
+    if not acquire_lock():
+        # A fade was already running and stayed busy past our wait window --
+        # exit quietly rather than colliding with it.
+        return
+
+    raw_arg = sys.argv[1]
     duration = float(sys.argv[2]) if len(sys.argv) > 2 else 0.6
+
+    image_path = resolve_image_path(raw_arg)
 
     app = NSApplication.sharedApplication()
 
     screen = NSScreen.mainScreen()
     frame = screen.frame()
 
-    # The "curtain" window, sitting at exactly the same layer as the desktop
-    # picture itself (kCGDesktopWindowLevel). This means it will only ever
-    # cover the desktop background -- never your open app windows.
     window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
         frame, NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False
     )
@@ -209,16 +262,11 @@ def main() -> None:
 
     image_view = NSImageView.alloc().initWithFrame_(frame)
     image_view.setImage_(cropped_image)
-    # Image is already cropped to the exact target aspect ratio and size,
-    # so stretching it axis-independently to fill the view causes no
-    # distortion -- it's a 1:1 fit at this point.
     image_view.setImageScaling_(NSImageScaleAxesIndependently)
 
     window.setContentView_(image_view)
     window.orderFrontRegardless()
 
-    # Safety net: if the event loop somehow never stops cleanly, force-exit
-    # a bit after the fade should have finished, rather than hanging forever.
     def _hard_exit():
         release_lock()
         os._exit(0)
@@ -240,11 +288,6 @@ def main() -> None:
 
     def swap_then_fade_out():
         set_real_wallpaper(image_path)
-        # Small buffer so the real desktop repaint (handled by a separate
-        # background process) has time to actually finish while it's still
-        # fully hidden behind our opaque curtain -- otherwise the fade-out
-        # can start a beat before the repaint catches up, causing a brief
-        # flash of the old wallpaper right at the end.
         AppHelper.callLater(0.25, fade_out_and_quit)
 
     NSAnimationContext.beginGrouping()
