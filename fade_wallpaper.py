@@ -45,7 +45,7 @@ HISTORY_MAX_ENTRIES = 200  # hard cap so the history file never grows unbounded
 # running fade to finish, instead of immediately giving up. This is what
 # makes rapid re-taps of the menu bar button queue up instead of silently
 # doing nothing.
-LOCK_WAIT_TIMEOUT = 4.0
+LOCK_WAIT_TIMEOUT = 2.5
 LOCK_POLL_INTERVAL = 0.1
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".tiff", ".gif", ".bmp"}
